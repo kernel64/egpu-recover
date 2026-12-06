@@ -8,14 +8,18 @@
     card leave: the device node stays "OK" while the hardware came back with an
     empty PCI configuration, and nvidia-smi reports "GPU is lost".
 
-    This script forces Windows to re-initialise the card, escalating only when
-    the previous stage did not work:
-        1. restart  : restart the GPU device node, then its sibling functions
-        2. rescan   : remove the device nodes, then rescan the PCI bus
-        3. rootport : disable/enable the parent root port (full re-enumeration)
+    This script forces Windows to re-initialise the card:
+        restart  : restart the GPU device node, then its sibling functions.
+                   This is the only thing done automatically.
+        rootport : disable/enable the parent root port. Manual only
+                   (-Stage rootport), refused when the port hosts anything
+                   that is not a function of the same card.
 
-    Stage 3 is refused when the root port hosts anything that is not a function
-    of the same card.
+    The GPU device node is never removed: Windows would reinstall the driver,
+    which rebuilds the driver registry key and loses what was stored there.
+    Many eGPU setups only start thanks to a value in that key (RM1774520, the
+    "error 43 fix"); when "install" saw it, the script puts it back before a
+    restart if it has gone missing.
 
     Triggers (set by the scheduled tasks created by "install"):
         Manual   : run by hand; always acts when the card is lost.
@@ -38,7 +42,7 @@
     recover: log what would be done without changing anything (no elevation needed).
 
 .PARAMETER Stage
-    recover: auto (default, escalate 1 -> 2 -> 3) or a single stage.
+    recover: auto (default, same as restart), restart or rootport.
 
 .PARAMETER WatchdogMinutes
     install: period of the watchdog task; 0 disables it. Default 5.
@@ -50,7 +54,7 @@
     .\Recover-eGPU.ps1 install
     .\Recover-eGPU.ps1 status
     .\Recover-eGPU.ps1                      # recover now if the GPU is lost
-    .\Recover-eGPU.ps1 -Force -DryRun       # show every command of every stage
+    .\Recover-eGPU.ps1 -Force -DryRun       # show the commands without running them
 #>
 [CmdletBinding()]
 param(
@@ -61,7 +65,7 @@ param(
     [string]$Trigger = 'Manual',
     [switch]$Force,
     [switch]$DryRun,
-    [ValidateSet('auto', 'restart', 'rescan', 'rootport')]
+    [ValidateSet('auto', 'restart', 'rootport')]
     [string]$Stage = 'auto',
     # Overrides the configured / auto-detected eGPU.
     [string]$GpuInstanceId = '',
@@ -79,8 +83,9 @@ $ErrorActionPreference = 'Stop'
 # $PSScriptRoot is not usable in a parameter default under Windows PowerShell 5.1.
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.json' }
 
-$ScriptVersion = '1.2.0'
+$ScriptVersion = '1.3.0'
 $EventSource = 'eGPU-Recover'
+$Error43Value = 'RM1774520'   # driver-key value known as the eGPU "error 43 fix"
 $TaskPath = '\eGPU-Recover\'
 $InstallDir = Join-Path $env:ProgramFiles 'eGPU-Recover'
 $LogFile = Join-Path $DataDir 'egpu-recover.log'
@@ -117,7 +122,7 @@ function Read-ConfigFile {
     param([string]$Path)
     $c = [ordered]@{
         GpuInstanceId = ''; SettleSeconds = 10; VerifySeconds = 45
-        Notify = $true; MaxLogKB = 512; WatchdogMinutes = 5
+        Notify = $true; MaxLogKB = 512; WatchdogMinutes = 5; Error43Fix = $false
     }
     if ($Path -and (Test-Path $Path)) {
         try {
@@ -273,7 +278,7 @@ function Find-EgpuCandidates {
 
 function Resolve-GpuId {
     # Configured ID first, then live detection, then the ID remembered from a
-    # previous run (the device node may have been removed by stage 2).
+    # previous run (the device node may be gone for now).
     param($State)
     if ($cfg.GpuInstanceId) { return [string]$cfg.GpuInstanceId }
     $found = @(Find-EgpuCandidates)
@@ -351,6 +356,50 @@ function Test-NodePending {
     return ($dev.Status -ne 'OK' -or [bool]($status -band 0x100))
 }
 
+# ------------------------------------------------------- error 43 fix ------
+# On many laptops the NVIDIA driver refuses to start an eGPU (Code 43) unless the
+# driver key of the card holds RM1774520 = 1. Windows rebuilds that key whenever
+# the device is reinstalled, and the value goes with it.
+
+function Get-DriverKeyPath {
+    # Registry path of the driver key of a device, '' when it cannot be told.
+    param([string]$Id)
+    $sub = [string](Get-PnpDeviceProperty -InstanceId $Id -KeyName DEVPKEY_Device_Driver -ErrorAction SilentlyContinue).Data
+    if ($sub -notmatch '^\{[0-9A-Fa-f-]{36}\}\\\d{4}$') { return '' }
+    return "HKLM:\SYSTEM\CurrentControlSet\Control\Class\$sub"
+}
+
+function Get-DriverKeyValue {
+    param([string]$Path, [string]$Name)
+    return (Get-ItemProperty -Path $Path -Name $Name -ErrorAction SilentlyContinue).$Name
+}
+
+function Set-DriverKeyValue {
+    param([string]$Path, [string]$Name, [int]$Value)
+    New-ItemProperty -Path $Path -Name $Name -PropertyType DWord -Value $Value -Force | Out-Null
+}
+
+function Test-Error43Fix {
+    param([string]$Id)
+    $key = Get-DriverKeyPath $Id
+    if (-not $key) { return $false }
+    return ([int](Get-DriverKeyValue $key $Error43Value) -eq 1)
+}
+
+function Restore-Error43Fix {
+    # Puts the value back when "install" recorded it and it has gone missing.
+    # Does nothing on a machine that never had it.
+    param([string]$Id)
+    if (-not $cfg.Error43Fix -or $Id -notlike 'PCI\VEN_10DE*') { return }
+    $key = Get-DriverKeyPath $Id
+    if (-not $key) { Write-Log '  WARNING: driver key not found, the error 43 fix cannot be checked'; return }
+    if ([int](Get-DriverKeyValue $key $Error43Value) -eq 1) { return }
+    if ($DryRun) { Write-Log "  [dry-run] restore $Error43Value = 1 in $key"; return }
+    Write-Log "  the error 43 fix ($Error43Value) is missing from the driver key: restoring it"
+    try { Set-DriverKeyValue $key $Error43Value 1 }
+    catch { Write-Log "  WARNING: could not write $Error43Value ($($_.Exception.Message))" }
+}
+
 # ------------------------------------------------------ device actions ------
 
 function Test-HasAudio {
@@ -383,8 +432,16 @@ function Invoke-AudioReleased {
 }
 
 function Remove-Node {
+    # For the sibling functions only. A display adapter is refused: removing its
+    # node makes Windows reinstall the driver, and the card may not start again
+    # afterwards (see the error 43 fix above).
     param([string]$Id)
     Assert-SafeId $Id
+    $dev = Get-PnpDevice -InstanceId $Id -ErrorAction SilentlyContinue
+    if ($dev -and $dev.Class -eq 'Display') {
+        Write-Log "  refused: the node of a display adapter is never removed ($Id)"
+        return [pscustomobject]@{ ExitCode = -1; Output = 'refused' }
+    }
     $needAudio = Test-HasAudio -Id $Id
     return (Invoke-AudioReleased -Needed $needAudio -Body { Invoke-PnpUtil ('/remove-device "{0}" /subtree' -f $Id) })
 }
@@ -393,7 +450,7 @@ function Reset-Node {
     # Removes one device node and lets a bus rescan re-create it. Unlike a
     # restart, this also works on a node latched in "restart pending".
     param([string]$Id)
-    [void](Remove-Node $Id)
+    if ((Remove-Node $Id).ExitCode -eq -1) { return $false }
     if ($DryRun) { [void](Invoke-PnpUtil '/scan-devices'); return $true }
     Start-Sleep -Seconds 2
     [void](Invoke-PnpUtil '/scan-devices')
@@ -435,25 +492,18 @@ function Repair-Siblings {
 
 function Invoke-StageRestart {
     param($State)
-    Write-Log 'Stage 1: restart the GPU device node'
+    Write-Log 'Restarting the GPU device node'
     Assert-SafeId $State.Gpu
+    Restore-Error43Fix $State.Gpu
     [void](Invoke-PnpUtil ('/restart-device "{0}"' -f $State.Gpu))
 }
 
-function Invoke-StageRescan {
-    param($State)
-    Write-Log 'Stage 2: remove the device nodes, then rescan the PCI bus'
-    $State.PendingRescan = $true
-    Save-State $State
-    foreach ($id in @($State.Gpu) + @($State.Siblings)) { [void](Remove-Node $id) }
-    if (-not $DryRun) { Start-Sleep -Seconds 2 }
-    [void](Invoke-PnpUtil '/scan-devices')
-}
-
 function Invoke-StageRootPort {
+    # Manual only. The child nodes are taken down with the port but not
+    # uninstalled, so their driver keys survive.
     param($State)
     $port = [string]$State.RootPort
-    Write-Log "Stage 3: disable/enable the root port $port"
+    Write-Log "Disabling and re-enabling the root port $port"
     if ($port -notlike 'PCI\*') { Write-Log '  refused: the parent is not a PCI bridge'; return }
     Assert-SafeId $port
     $known = @($State.Gpu) + @($State.Siblings)
@@ -517,7 +567,7 @@ function Invoke-Recovery {
     $state = Get-State
     $quiet = ($Trigger -eq 'Watchdog')
 
-    # Safety net: a root port left disabled by an interrupted stage 3.
+    # Safety net: a root port left disabled by an interrupted root port cycle.
     if ($state.RootPortToReenable -and -not $DryRun) {
         Write-Log "Re-enabling the root port left disabled by an interrupted run: $($state.RootPortToReenable)"
         Assert-SafeId $state.RootPortToReenable
@@ -615,30 +665,25 @@ function Invoke-Recovery {
     Write-Log ("[{0}] eGPU is {1}: starting recovery (v{2}, stage={3}, dry-run={4})" -f $Trigger, $health, $ScriptVersion, $Stage, [bool]$DryRun)
     Write-Log ("  GPU={0} | root port={1} | siblings={2}" -f $state.Gpu, $state.RootPort, ($state.Siblings -join ', '))
 
-    $stages = @('restart', 'rescan', 'rootport')
-    if ($Stage -ne 'auto') { $stages = @($Stage) }
-    foreach ($s in $stages) {
-        switch ($s) {
-            'restart'  { Invoke-StageRestart  $state }
-            'rescan'   { Invoke-StageRescan   $state }
-            'rootport' { Invoke-StageRootPort $state }
-        }
-        if ($DryRun) {
-            if ($s -eq 'restart') { [void](Repair-Siblings $state -Always) }
-            continue
-        }
-        if (Wait-Healthy $state) {
-            Update-Topology $state
-            # Stage 1 only touched the GPU: its siblings lost power too.
-            if ($s -eq 'restart') { [void](Repair-Siblings $state -Always) }
-            else { [void](Repair-Siblings $state) }
-            Complete-Success $state "stage '$s'"
-            return
-        }
-        Write-Log "Stage '$s' did not bring the GPU back (state: $(Get-Health $state))."
+    # Automatic recovery restarts the device node and nothing more. The root
+    # port cycle has to be asked for by hand.
+    $s = 'restart'
+    if ($Stage -eq 'rootport') { $s = 'rootport' }
+    if ($s -eq 'restart') { Invoke-StageRestart $state } else { Invoke-StageRootPort $state }
+    if ($DryRun) {
+        if ($s -eq 'restart') { [void](Repair-Siblings $state -Always) }
+        Write-Log 'Dry run complete: nothing was changed.'
+        return
     }
-    if ($DryRun) { Write-Log 'Dry run complete: nothing was changed.'; return }
-    Complete-Failure $state 'every stage was tried'
+    if (Wait-Healthy $state) {
+        Update-Topology $state
+        # The restart only touched the GPU: its siblings lost power too.
+        if ($s -eq 'restart') { [void](Repair-Siblings $state -Always) }
+        else { [void](Repair-Siblings $state) }
+        Complete-Success $state "stage '$s'"
+        return
+    }
+    Complete-Failure $state "stage '$s' did not bring the card back (state: $(Get-Health $state))"
 }
 
 # -------------------------------------------------------------- status ------
@@ -660,6 +705,11 @@ function Show-Status {
         "  GPU        : $name"
         "               $($state.Gpu)"
         "  Health     : $(Get-Health $state)"
+        if ($state.Gpu -like 'PCI\VEN_10DE*') {
+            $present = 'missing'; if (Test-Error43Fix $state.Gpu) { $present = 'present' }
+            $kept = 'not watched'; if ($cfg.Error43Fix) { $kept = 'restored before a restart if missing' }
+            "  Error 43   : $Error43Value $present in the driver key ($kept)"
+        }
         "  Root port  : $($state.RootPort) (PCI bus $($state.BusNumber))"
         foreach ($id in @($state.Siblings)) {
             $flag = 'ok'; if (Test-NodePending $id) { $flag = 'PENDING' }
@@ -739,6 +789,10 @@ function Install-Recovery {
     if ($VerifySeconds -ge 0) { $new.VerifySeconds = $VerifySeconds }
     if ($WatchdogMinutes -ge 0) { $new.WatchdogMinutes = $WatchdogMinutes }
     if ($NoNotify) { $new.Notify = $false }
+    # Remember that this card runs with the error 43 fix. A previous "yes" is
+    # kept: the value may be missing right now, which is when it matters.
+    if (Test-Error43Fix $gpu) { $new.Error43Fix = $true }
+    if ($new.Error43Fix) { Write-Log "  error 43 fix: $Error43Value will be restored before a restart if it goes missing" }
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     if ($PSCommandPath -ne $target) {
         Copy-Item -Path $PSCommandPath -Destination $target -Force

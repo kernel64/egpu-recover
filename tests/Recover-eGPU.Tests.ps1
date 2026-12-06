@@ -19,6 +19,7 @@ Describe 'Recover-eGPU' {
         $IGPU = 'PCI\VEN_8086&DEV_9A60&SUBSYS_0A701028&REV_01\3&1&0&10'
         $DGPU = 'PCI\VEN_10DE&DEV_2560&SUBSYS_0A701028&REV_A1\4&2&0&0008'
         $ROOT = 'ACPI\PNP0A08\0'
+        $GPUKEY = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0002'
 
         $SmiHealthy = @{ ExitCode = 0; Output = '00000000:2D:00.0, NVIDIA GeForce RTX 5070' }
         $SmiLost = @{ ExitCode = 15; Output = 'Unable to determine the device handle for gpu 0000:2D:00.0: GPU is lost. Reboot the system to recover this GPU' }
@@ -29,6 +30,7 @@ Describe 'Recover-eGPU' {
             return @{
                 InstanceId = $Id; FriendlyName = $Name; Class = $Class; Parent = $Parent; Bus = $Bus
                 Present = $true; Status = 'OK'; Problem = 'CM_PROB_NONE'; DevNodeStatus = 0x180200A
+                Driver = ''
             }
         }
 
@@ -47,8 +49,10 @@ Describe 'Recover-eGPU' {
             }
             $devices[$DGPU].Status = 'Error'
             $devices[$DGPU].Problem = 'CM_PROB_DISABLED'
+            $devices[$GPU].Driver = '{4d36e968-e325-11ce-bfc1-08002be10318}\0002'
             $global:W = @{
                 Devices     = $devices
+                Reg         = @{}                                          # "<key path>|<value name>" -> data
                 Smi         = $SmiHealthy
                 SmiQueue    = New-Object System.Collections.ArrayList      # answers served before Smi
                 SmiCalls    = 0
@@ -84,6 +88,7 @@ Describe 'Recover-eGPU' {
                 'DEVPKEY_Device_Parent' { $value = $d.Parent }
                 'DEVPKEY_Device_BusNumber' { $value = $d.Bus }
                 'DEVPKEY_Device_DevNodeStatus' { $value = $d.DevNodeStatus }
+                'DEVPKEY_Device_Driver' { $value = $d.Driver }
                 'DEVPKEY_Device_Children' {
                     $value = @($global:W.Devices.Values |
                             Where-Object { $_.Parent -eq $d.InstanceId -and $_.Present } |
@@ -106,6 +111,8 @@ Describe 'Recover-eGPU' {
             return (& $global:W.OnPnp $Arguments)
         }
         Mock Get-NvidiaSmiPath { 'C:\fake\nvidia-smi.exe' }
+        Mock Get-DriverKeyValue { $global:W.Reg["$Path|$Name"] }
+        Mock Set-DriverKeyValue { $global:W.Reg["$Path|$Name"] = $Value }
         Mock Write-Log { [void]$global:W.Log.Add($Message) }
         Mock Send-Notice { [void]$global:W.Notices.Add("$Level|$Text") }
         Mock Test-OnAC { $global:W.OnAC }
@@ -285,13 +292,67 @@ Describe 'Recover-eGPU' {
             $global:W.AudioStarts | Should -Be 1
         }
         It 'does not touch the audio service for a node without audio below it' {
+            $usb = 'PCI\VEN_10DE&DEV_2F81&SUBSYS_000010DE&REV_A1\4&1&0&02E8'
+            $global:W.Devices[$usb] = New-Device $usb 'USB xHCI Host Controller' 'USB' $PORT 45
             $global:W.OnPnp = {
                 param($a)
                 if ($a -like '/restart-device*') { return [pscustomobject]@{ ExitCode = 3010; Output = 'reboot required' } }
                 return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
             }
-            [void](Restart-Node $GPU)
+            [void](Restart-Node $usb)
+            (Get-Calls '/remove-device*').Count | Should -Be 1
             $global:W.AudioStops | Should -Be 0
+        }
+        It 'never removes the node of a display adapter, even when its restart is vetoed' {
+            $global:W.OnPnp = {
+                param($a)
+                if ($a -like '/restart-device*') { return [pscustomobject]@{ ExitCode = 3010; Output = 'reboot required' } }
+                return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
+            }
+            Restart-Node $GPU | Should -BeFalse
+            (Get-Calls '/remove-device*').Count | Should -Be 0
+            (Get-Calls '/scan-devices').Count | Should -Be 0
+            ($global:W.Log -join "`n") | Should -Match 'never removed'
+        }
+    }
+
+    Context 'Error 43 fix' {
+        It 'reads the value from the driver key of the card' {
+            Test-Error43Fix $GPU | Should -BeFalse
+            $global:W.Reg["$GPUKEY|RM1774520"] = 1
+            Test-Error43Fix $GPU | Should -BeTrue
+        }
+        It 'is not found on a device without a driver key' {
+            Test-Error43Fix $AUD | Should -BeFalse
+        }
+        It 'puts the value back when install recorded it and it is missing' {
+            $cfg.Error43Fix = $true
+            Restore-Error43Fix $GPU
+            $global:W.Reg["$GPUKEY|RM1774520"] | Should -Be 1
+        }
+        It 'writes nothing on a machine that never had the value' {
+            Restore-Error43Fix $GPU
+            $global:W.Reg.Count | Should -Be 0
+        }
+        It 'leaves a value that is already there alone' {
+            $cfg.Error43Fix = $true
+            $global:W.Reg["$GPUKEY|RM1774520"] = 1
+            Restore-Error43Fix $GPU
+            Should -Invoke Set-DriverKeyValue -Times 0 -Exactly
+        }
+        It 'writes nothing in a dry run' {
+            $cfg.Error43Fix = $true; $DryRun = $true
+            Restore-Error43Fix $GPU
+            $global:W.Reg.Count | Should -Be 0
+            ($global:W.Log -join "`n") | Should -Match '\[dry-run\] restore RM1774520'
+        }
+        It 'is only meant for NVIDIA cards' {
+            $cfg.Error43Fix = $true
+            $amd = 'PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\SERIAL02'
+            $global:W.Devices[$amd] = New-Device $amd 'AMD Radeon RX 9070' 'Display' $PORT 45
+            $global:W.Devices[$amd].Driver = '{4d36e968-e325-11ce-bfc1-08002be10318}\0005'
+            Restore-Error43Fix $amd
+            $global:W.Reg.Count | Should -Be 0
         }
     }
 
@@ -376,7 +437,8 @@ Describe 'Recover-eGPU' {
             Invoke-Recovery
             $global:W.Calls.Count | Should -Be 0
             $global:W.AudioStops | Should -Be 0
-            ($global:W.Log -join "`n") | Should -Match '\[dry-run\] pnputil /disable-device'
+            ($global:W.Log -join "`n") | Should -Match '\[dry-run\] pnputil /restart-device'
+            ($global:W.Log -join "`n") | Should -Not -Match 'remove-device|disable-device'
             Test-Path $StateFile | Should -BeFalse
         }
         It 'reports an error when no eGPU can be identified (manual run)' {
@@ -416,29 +478,44 @@ Describe 'Recover-eGPU' {
             Should -Invoke Start-Sleep -ParameterFilter { $Seconds -eq 10 } -Times 1 -Exactly
             (Get-Calls '/restart-device*').Count | Should -BeGreaterThan 0
         }
-        It 'escalates to stage 2 when the restart does not help, and stops there' {
-            $global:W.OnPnp = {
-                param($a)
-                if ($a -eq '/scan-devices') { $global:W.Smi = @{ ExitCode = 0; Output = '00000000:2D:00.0, NVIDIA GeForce RTX 5070' } }
-                return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
-            }
+        It 'only restarts the card when that does not help: no removal, no root port cycle' {
             Invoke-Recovery
-            (Get-Calls '/remove-device*DEV_2F04*').Count | Should -Be 1
-            (Get-Calls '/remove-device*DEV_2F80*').Count | Should -Be 1
-            (Get-Calls '/disable-device*').Count | Should -Be 0
-            $Run.ExitCode | Should -Be 0
-            (Get-State).PendingRescan | Should -BeFalse
-        }
-        It 'tries every stage in order, then records the failure and notifies once' {
-            Invoke-Recovery
-            $order = @($global:W.Calls | ForEach-Object { ($_ -split ' ')[0] })
-            $order.IndexOf('/restart-device') | Should -BeLessThan $order.IndexOf('/remove-device')
-            $order.IndexOf('/remove-device') | Should -BeLessThan $order.IndexOf('/disable-device')
-            $order.IndexOf('/disable-device') | Should -BeLessThan $order.IndexOf('/enable-device')
+            $global:W.Calls.Count | Should -Be 1
+            $global:W.Calls[0] | Should -BeLike '/restart-device*DEV_2F04*'
+            $global:W.AudioStops | Should -Be 0
             $Run.ExitCode | Should -Be 1
             (Get-State).FailCount | Should -Be 1
             $global:W.Notices.Count | Should -Be 1
             $global:W.Notices[0] | Should -BeLike 'Error|*'
+        }
+        It 'restores the error 43 fix before restarting a card stuck in Code 43' {
+            $cfg.Error43Fix = $true; $cfg.GpuInstanceId = $GPU
+            $global:W.Smi = @{ ExitCode = 0; Output = '00000000:2D:00.0, NVIDIA GeForce RTX 5070' }
+            $global:W.Devices[$GPU].Status = 'Error'
+            $global:W.Devices[$GPU].Problem = 'CM_PROB_FAILED_POST_START'
+            $global:W.OnPnp = {
+                param($a)
+                # The driver only starts the card when the value is already in the key.
+                $key = 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0002|RM1774520'
+                if ($a -like '/restart-device*DEV_2F04*' -and $global:W.Reg[$key] -eq 1) {
+                    $gpu = $global:W.Devices['PCI\VEN_10DE&DEV_2F04&SUBSYS_53221462&REV_A1\SERIAL01']
+                    $gpu.Status = 'OK'; $gpu.Problem = 'CM_PROB_NONE'
+                }
+                return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
+            }
+            Invoke-Recovery
+            $global:W.Reg["$GPUKEY|RM1774520"] | Should -Be 1
+            $Run.ExitCode | Should -Be 0
+            (Get-Calls '/remove-device*DEV_2F04*').Count | Should -Be 0
+            $global:W.Notices[0] | Should -BeLike 'Information|*'
+        }
+        It 'does not write the error 43 fix when install never saw it' {
+            $cfg.GpuInstanceId = $GPU
+            $global:W.Devices[$GPU].Status = 'Error'
+            $global:W.Devices[$GPU].Problem = 'CM_PROB_FAILED_POST_START'
+            Invoke-Recovery
+            $global:W.Reg.Count | Should -Be 0
+            $Run.ExitCode | Should -Be 1
         }
         It 'holds the watchdog back after a failure, but not a power event' {
             Invoke-Recovery                                  # fails: FailCount = 1
@@ -454,16 +531,17 @@ Describe 'Recover-eGPU' {
             (Get-State).FailCount | Should -Be 2
             $global:W.Notices.Count | Should -Be 1           # no second popup for the same incident
         }
-        It 'runs only the requested stage with -Stage' {
-            $Stage = 'restart'
+        It 'cycles the root port only when asked with -Stage rootport' {
+            $Stage = 'rootport'
             Invoke-Recovery
-            (Get-Calls '/restart-device*').Count | Should -Be 1
+            (Get-Calls '/restart-device*DEV_2F04*').Count | Should -Be 0
             (Get-Calls '/remove-device*').Count | Should -Be 0
-            (Get-Calls '/disable-device*').Count | Should -Be 0
+            (Get-Calls '/disable-device*DEV_43B0*').Count | Should -Be 1
+            (Get-Calls '/enable-device*DEV_43B0*').Count | Should -Be 1
             $Run.ExitCode | Should -Be 1
         }
-        It 'keeps rescanning cheaply once the nodes were removed, and recovers when the card answers again' {
-            # A previous run removed the nodes and failed: the card is absent, a rescan is pending.
+        It 'keeps rescanning cheaply while the nodes are gone, and recovers when the card answers again' {
+            # A root port cycle failed earlier: the card is absent, a rescan is pending.
             $state = Get-State
             $state.Gpu = $GPU; $state.RootPort = $PORT; $state.Siblings = @($AUD); $state.BusNumber = 45
             $state.PendingRescan = $true; $state.FailCount = 1; $state.LastAttempt = Get-Stamp

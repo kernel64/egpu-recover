@@ -4,3 +4,8 @@
 *.log.1
 state.json
 testResults.xml
+
+# Assistant files, never published
+CLAUDE.md
+CLAUDE.local.md
+.claude/

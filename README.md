@@ -1,143 +1,197 @@
 # eGPU-Recover
 
-Brings an external GPU back to life on Windows after it lost power, without rebooting the PC.
+My desktop graphics card is plugged into my laptop's M.2 slot through an adapter and has its own
+power supply. Every time the power goes out, the laptop carries on on battery but the card dies,
+and when the power comes back the external monitor stays black. Until now the only fix was to
+reboot the whole machine.
 
-## The problem
+It turns out a reboot isn't needed. This script brings the card back in about ten seconds, and it
+can do it on its own as soon as the power returns.
 
-An eGPU wired to an M.2/NVMe slot (M.2-to-PCIe or OCuLink adapter, with its own power supply) sits
-behind a PCIe root port that has no hot-plug support. During a mains outage the laptop keeps running
-on battery, but the card loses power. When the power returns:
+It is a single PowerShell script. Nothing to compile, no driver, no third-party tool.
 
-- Windows never noticed the card leave: Device Manager still shows it as working;
-- the hardware came back with an empty PCI configuration, so the driver talks to nothing:
-  the monitor stays black and `nvidia-smi` says `GPU is lost. Reboot the system to recover this GPU`.
+## Why the card doesn't come back
 
-Rebooting works, but is not needed: Windows only has to be told to re-initialise the device.
+An M.2 slot is wired to a PCIe root port with no hot-plug support. When the card loses power,
+Windows has no idea anything happened:
+
+- Device Manager still says "This device is working properly";
+- but the card restarted with a blank PCI configuration, so the driver is talking to nothing.
+  `nvidia-smi` reports `GPU is lost. Reboot the system to recover this GPU`.
+
+All it takes is asking Windows to restart that device (`pnputil /restart-device`): the PCI driver
+reprograms the card and the NVIDIA driver initialises it again, just like at boot.
+
+There is one trap: the HDMI audio function of the card. `audiodg.exe` keeps it open and refuses
+the restart. After that refusal Windows marks the device "restart pending" and turns down every
+later attempt until you reboot. The way out is to stop the Windows Audio service, remove the audio
+function, and let a rescan bring it back. The script does that for you. The sound cuts out for
+about fifteen seconds.
 
 ## Requirements
 
-- Windows 10 / 11, Windows PowerShell 5.1 (built in).
-- An administrator account (the install and every recovery need elevation).
-- NVIDIA card: `nvidia-smi` (installed with the driver) is used to detect a lost card.
-  Other vendors are handled with the Windows device status only, which does not detect a lost card.
+- Windows 10 or 11, with the Windows PowerShell 5.1 that ships with it.
+- An administrator account: installing and every recovery need elevation.
+- For an NVIDIA card, `nvidia-smi` (installed with the driver) is what tells a lost card apart.
+  The script also runs with other vendors' cards, but then it only sees what Device Manager shows,
+  which isn't enough to spot a lost card.
 
-## Quick start
+## Installation
+
+Download or clone the repo, then from that folder:
 
 ```
-egpu install      :: detects the eGPU, installs the automatic recovery (one UAC prompt)
-egpu status       :: configuration, card state, tasks, last log lines
+egpu install
 ```
 
-`egpu.cmd` is a launcher for `Recover-eGPU.ps1`; the equivalent PowerShell call is
-`powershell -ExecutionPolicy Bypass -File Recover-eGPU.ps1 install`.
+Accept the UAC prompt. The script finds the eGPU on its own (it ignores the integrated GPU and the
+laptop's internal GPU), copies itself to `C:\Program Files\eGPU-Recover` and creates two scheduled
+tasks. You can then delete the downloaded folder.
 
-After `install`, nothing else is needed: the card is recovered automatically when the power
-returns, and a popup tells you so.
+To check that everything is in place:
+
+```
+egpu status
+```
+
+Run it from an administrator prompt if you also want to see the scheduled tasks.
+
+`egpu.cmd` is a small launcher. Without it, the equivalent is:
+
+```
+powershell -ExecutionPolicy Bypass -File Recover-eGPU.ps1 install
+```
 
 ## Commands
 
 | Command | What it does |
 | --- | --- |
-| `egpu install` | Install or update. Options: `-GpuInstanceId <id>`, `-WatchdogMinutes <n>` (0 = off, default 5), `-SettleSeconds <n>` (default 10), `-NoNotify`. |
-| `egpu uninstall` | Remove the scheduled tasks and the program folder. Logs are kept. |
-| `egpu status` | Show the configuration, the card and its health, the tasks and the last log lines. Run it elevated to see the tasks. |
-| `egpu detect` | List the eGPU candidates. |
-| `egpu` or `egpu recover` | Recover now if the card is lost. `-Force` acts even when it looks healthy; `-Stage restart\|rescan\|rootport` runs one stage only. |
-| `egpu recover -Force -DryRun` | Print every command of every stage without changing anything (no elevation). |
+| `egpu install` | Installs or updates. Options: `-GpuInstanceId <id>` if several cards are found, `-WatchdogMinutes <n>` (0 disables it, 5 by default), `-SettleSeconds <n>` (10 by default), `-NoNotify`. |
+| `egpu uninstall` | Removes the tasks and the program folder. Logs are kept. |
+| `egpu status` | Card, its health, settings, tasks, last lines of the log. |
+| `egpu detect` | Lists the cards that look like an eGPU. |
+| `egpu` | Recovers the card now if it is lost. `-Force` acts even when it looks fine. |
+| `egpu -Force -DryRun` | Shows the commands that would run, without changing anything. Needs no elevation. |
+| `egpu -Stage rootport` | Last resort, by hand: disables and re-enables the PCIe port of the card. |
 
 ## How it works
 
-### Detecting a lost card
+### When the card counts as lost
 
-The card is **lost** when Windows shows the device as working but `nvidia-smi` reports it lost.
-Other states are never acted on automatically:
+The script only acts when it is sure. It checks what Device Manager says, then asks `nvidia-smi`.
 
 | State | Meaning | Automatic action |
 | --- | --- | --- |
-| Healthy | Listed by `nvidia-smi` on its PCI bus | none |
-| Lost / Error | Driver reports the hardware gone, or Windows reports a problem code | recovery |
-| Absent | No device node (eGPU not connected) | none, unless a previous recovery removed the node |
-| Disabled | Disabled by the user in Device Manager | none, even with `-Force` |
-| Unknown | The probe failed for another reason (driver update in progress...) | none |
+| Healthy | `nvidia-smi` sees the card on its PCI bus | none |
+| Lost | Windows says OK, the driver says the card is lost | recovery |
+| Error | Windows reports a problem code (Code 43...) | recovery |
+| Absent | The card isn't connected | none |
+| Disabled | You disabled it in Device Manager | none, even with `-Force` |
+| Unknown | `nvidia-smi` failed for another reason (driver update in progress...) | none |
 
-### Recovery stages
+### The recovery
 
-Each stage runs only if the previous one did not bring the card back.
+1. Restart the GPU (`pnputil /restart-device`).
+2. Restart the card's other functions, mostly HDMI audio, which lost power too. If Windows refuses,
+   the audio function is removed and brought back by a rescan, as explained above.
+3. Wait up to 45 seconds for the card to answer again.
 
-1. **restart** - restart the GPU device node (`pnputil /restart-device`), then restart its sibling
-   functions (HDMI audio...), which lost power too.
-2. **rescan** - remove the device nodes, then rescan the PCI bus.
-3. **rootport** - disable and re-enable the parent root port. Refused if that port hosts anything
-   that is not a function of the card.
+That's all it does automatically. Disabling and re-enabling the root port is still available with
+`-Stage rootport`, but only by hand. The script refuses it if that port hosts anything other than
+the card.
 
-The HDMI audio function is usually held open by `audiodg.exe`, which vetoes its restart. A vetoed
-restart latches the node in "restart pending" and Windows then refuses every further restart, so
-the script removes the node and rescans instead, with the Windows Audio service stopped around the
-removal. All sound drops for about 15 seconds when that happens.
+### What the script never does
+
+It never removes the GPU itself from Windows. I learned that one the hard way. Removing the node
+makes Windows reinstall the driver, which wipes the card's registry settings, and on my setup the
+card then wouldn't start again (see the next section).
+
+### Code 43 and the RM1774520 value
+
+On many laptops, the NVIDIA driver won't start an eGPU and shows error 43 in Device Manager. The
+well-known fix, found on eGPU forums, is a value added to the card's driver key:
+
+```
+HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\<NNNN>
+    RM1774520    REG_DWORD    1
+```
+
+That value vanishes whenever Windows reinstalls the card's driver. If `egpu install` finds it,
+it remembers it, and puts it back before restarting the card if it has gone missing in the
+meantime. On a machine that never had it, the script writes nothing to the registry.
+
+`egpu status` shows whether the value is there and whether it is being watched.
 
 ### Triggers
 
-`install` registers two scheduled tasks, running as SYSTEM, in the Task Scheduler folder
-`\eGPU-Recover\`:
+`install` creates two tasks running as SYSTEM, in the `\eGPU-Recover\` folder of the Task
+Scheduler.
 
-- **Power** - fired by Kernel-Power event 105 (mains/battery switch). On battery it does nothing.
-  On mains it waits `SettleSeconds` for the eGPU power supply, then recovers the card if it is lost.
-  This relies on the laptop charger and the eGPU power supply sharing the same mains.
-- **Watchdog** - every `WatchdogMinutes` and on resume from sleep, for power drops that produce no
-  such event. It does not start on battery, logs nothing while the card is healthy, and confirms a
-  lost reading with a second probe before acting.
+- **Power**: fires when the laptop switches between mains and battery (Kernel-Power event 105).
+  On battery it does nothing. When mains comes back, it waits 10 seconds for the eGPU power supply
+  to settle, then recovers the card if needed. This only works if the laptop charger and the eGPU
+  power supply are on the same circuit.
+- **Watchdog**: runs every 5 minutes and when the PC wakes from sleep. It covers the case where
+  only the eGPU lost power: the laptop didn't notice anything, so no power event fired. It doesn't
+  run on battery, writes nothing to the log while all is well, and probes twice before acting.
 
-After a failed recovery the watchdog waits 5, 15, 45 then 60 minutes between attempts and gives up
-after 5 failures; a power event, a manual run, or one day resets that. A power event always retries.
+After a failed attempt the watchdog backs off (5, 15, 45, then 60 minutes) and gives up after five
+failures. A power event or a manual run always retries, and the counter resets after a day.
 
-## Files
+## Files and settings
 
-| Path | Content |
+| Where | What |
 | --- | --- |
-| `C:\Program Files\eGPU-Recover\` | `Recover-eGPU.ps1`, `egpu.cmd`, `config.json`. Writable by administrators only, because the tasks run as SYSTEM. |
-| `C:\ProgramData\eGPU-Recover\egpu-recover.log` | Log, rotated at 512 KB (one previous file kept). |
-| `C:\ProgramData\eGPU-Recover\state.json` | Card topology, last check, failure counter. |
+| `C:\Program Files\eGPU-Recover\` | The script, the launcher and `config.json`. Writable by administrators only, since the tasks run as SYSTEM. |
+| `C:\ProgramData\eGPU-Recover\egpu-recover.log` | The log. Rotated at 512 KB, one old file kept. |
+| `C:\ProgramData\eGPU-Recover\state.json` | What the script knows about the card between runs. |
 
-`config.json`:
+Settings in `config.json`:
 
-| Key | Default | Meaning |
+| Key | Default | Role |
 | --- | --- | --- |
-| `GpuInstanceId` | detected | Device instance ID of the eGPU. |
-| `SettleSeconds` | 10 | Wait after the power returns before touching the card. |
-| `VerifySeconds` | 45 | How long each stage is given to bring the card back. |
-| `WatchdogMinutes` | 5 | Watchdog period (applied by `install`). |
-| `Notify` | true | Desktop popup after a recovery or a failure. |
-| `MaxLogKB` | 512 | Log size that triggers rotation. |
+| `GpuInstanceId` | detected | Windows identifier of the eGPU. |
+| `SettleSeconds` | 10 | Wait after the power returns, before touching the card. |
+| `VerifySeconds` | 45 | How long the card gets to come back after a restart. |
+| `WatchdogMinutes` | 5 | Watchdog period (applied at install). |
+| `Notify` | true | Popup on the desktop after a recovery or a failure. |
+| `MaxLogKB` | 512 | Log size before rotation. |
+| `Error43Fix` | detected | `true` if the card relies on RM1774520. Set by `install`. |
 
-Edit it as administrator, or run `egpu install` again with the matching option.
+To change a setting, edit the file as administrator or run `egpu install` again with the matching
+option.
 
 ## Notifications
 
-- Desktop popup (`msg.exe`) after a recovery, and after the first failure of an incident.
-- Windows Event Log, log *Application*, source *eGPU-Recover*: event 1000 (recovered),
-  event 1001 (recovery failed).
+- A popup on the desktop after a recovery, and after the first failure of an incident.
+- An entry in the Windows Event Log, *Application* log, source *eGPU-Recover*: event 1000 for a
+  recovery, 1001 for a failure.
 
-## Troubleshooting
+## When things go wrong
 
-- **Nothing happened after an outage** - run `egpu status` elevated and read the log. If the laptop
-  charger did not lose power, no power event was fired: the watchdog catches it within
-  `WatchdogMinutes`, or run `egpu` by hand.
-- **The card came back but the monitor has no sound** - run `egpu`: a pending audio function is
-  repaired on its own.
-- **`egpu install` cannot pick the eGPU** - several candidates: run `egpu detect`, then
+- **Nothing happened after an outage.** If the laptop charger didn't lose power, no power event
+  fired. The watchdog catches it within five minutes, or run `egpu` yourself. The log tells you
+  what was tried.
+- **Picture's back but no sound on the monitor.** Run `egpu`: a stuck audio function is repaired
+  even when the GPU is fine.
+- **The card shows Code 43.** Check with `egpu status` that RM1774520 is present. If it's missing
+  and isn't being watched, add it by hand (see above), run `egpu install` again, then `egpu`.
+- **`egpu install` can't pick the card.** Several candidates: `egpu detect`, then
   `egpu install -GpuInstanceId "<id>"`.
-- **Recovery failed** - the log shows each `pnputil` command with its exit code. A reboot always
-  recovers the card.
+- **Recovery fails.** The log lists every `pnputil` command with its exit code. A reboot always
+  brings the card back.
 
-## Tested / not tested
+## What has been tested
 
-Tested on a Dell G15 5511 (Windows 11) with a GeForce RTX 5070 on an M.2 adapter:
+On a Dell G15 laptop (Windows 11) with a GeForce RTX 5070 on an M.2 adapter:
 
-- stage 1 recovered a lost card in about 10 seconds, without reboot;
-- the remove-and-rescan fallback restored the HDMI audio function.
+- a card lost after a real power cut came back with the restart, without a reboot;
+- the HDMI audio came back after the audio service was stopped and the function removed and
+  rescanned;
+- a card stuck in Code 43 came back once RM1774520 was restored and the device restarted.
 
-Not yet verified on hardware: stages 2 and 3 applied to the GPU itself, and the automatic trigger
-after a real outage.
+The automatic tasks run fine (as SYSTEM, every 5 minutes), but I haven't yet had a real outage
+since the last version. Feedback from other setups (Thunderbolt, OCuLink, AMD cards) is welcome.
 
 ## Development
 
@@ -145,8 +199,12 @@ after a real outage.
 powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 ```
 
-runs the syntax check, PSScriptAnalyzer and the unit tests (Pester 5 or later). The tests replace
-the device cmdlets, `pnputil`, `nvidia-smi`, the audio service and the power state with fakes:
-they touch no real device and need no elevation.
+runs a syntax check, PSScriptAnalyzer and the Pester tests (Pester 5 or later). The tests fake
+everything that touches the system (devices, `pnputil`, `nvidia-smi`, the registry, the audio
+service, the power state), so they need neither an eGPU nor admin rights.
 
-Keep `Recover-eGPU.ps1` pure ASCII: Windows PowerShell 5.1 reads a BOM-less file as ANSI.
+Keep `Recover-eGPU.ps1` in plain ASCII: Windows PowerShell 5.1 reads a file without a BOM as ANSI.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
