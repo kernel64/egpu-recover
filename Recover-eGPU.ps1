@@ -32,6 +32,8 @@
     recover (default) : recover the card if it is lost
     status            : show configuration, card state, tasks and the last log lines
     detect            : list the eGPU candidates
+    probe             : run the DirectX check on the card and print its verdict
+                        (diagnostic; the check used for non-NVIDIA cards)
     install           : install or update the automatic recovery (scheduled tasks)
     uninstall         : remove it
 
@@ -59,7 +61,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('Recover', 'Status', 'Detect', 'Install', 'Uninstall')]
+    [ValidateSet('Recover', 'Status', 'Detect', 'Probe', 'Install', 'Uninstall')]
     [string]$Action = 'Recover',
     [ValidateSet('Manual', 'Power', 'Watchdog')]
     [string]$Trigger = 'Manual',
@@ -83,7 +85,7 @@ $ErrorActionPreference = 'Stop'
 # $PSScriptRoot is not usable in a parameter default under Windows PowerShell 5.1.
 if (-not $ConfigPath) { $ConfigPath = Join-Path $PSScriptRoot 'config.json' }
 
-$ScriptVersion = '1.3.0'
+$ScriptVersion = '1.4.0'
 $EventSource = 'eGPU-Recover'
 $Error43Value = 'RM1774520'   # driver-key value known as the eGPU "error 43 fix"
 $TaskPath = '\eGPU-Recover\'
@@ -312,6 +314,160 @@ function Get-NvidiaSmiPath {
     return ''
 }
 
+# ------------------------------------------------------ DirectX probe ------
+# For cards without nvidia-smi (AMD, Intel Arc...). Opens the card through
+# Direct3D 11 like a game would, submits an empty piece of work and waits for
+# the GPU to signal it. A card that lost power cannot signal anything.
+# NOT TESTED on a lost card: only the healthy case was checked (NVIDIA and
+# Intel). It runs in a child process with a timeout, so a crash or a hang in
+# the driver gives "Unknown", which is never acted on automatically.
+
+$DxProbeSource = @'
+using System;
+using System.Runtime.InteropServices;
+
+public static class EgpuDxProbe
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct AdapterDesc1
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
+        public uint VendorId, DeviceId, SubSysId, Revision;
+        public UIntPtr DedicatedVideoMemory, DedicatedSystemMemory, SharedSystemMemory;
+        public uint LuidLow; public int LuidHigh; public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct QueryDesc { public uint Query; public uint MiscFlags; }
+
+    [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+    [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, int driverType, IntPtr software,
+        uint flags, IntPtr levels, uint levelCount, uint sdkVersion, out IntPtr device, out int level, out IntPtr context);
+
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate uint ReleaseFn(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumAdapters1Fn(IntPtr self, uint index, out IntPtr adapter);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetDesc1Fn(IntPtr self, out AdapterDesc1 desc);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int CreateQueryFn(IntPtr self, ref QueryDesc desc, out IntPtr query);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int RemovedReasonFn(IntPtr self);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void EndFn(IntPtr self, IntPtr async);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int GetDataFn(IntPtr self, IntPtr async, IntPtr data, uint size, uint flags);
+    [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate void FlushFn(IntPtr self);
+
+    // COM vtable slots (dxgi.h / d3d11.h).
+    const int SlotRelease = 2, SlotEnumAdapters1 = 12, SlotGetDesc1 = 10;
+    const int SlotCreateQuery = 24, SlotDeviceRemovedReason = 39;
+    const int SlotEnd = 28, SlotGetData = 29, SlotFlush = 111;
+
+    static Delegate Fn(IntPtr obj, int slot, Type t)
+    {
+        IntPtr vtable = Marshal.ReadIntPtr(obj);
+        return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(vtable, slot * IntPtr.Size), t);
+    }
+
+    static void Release(IntPtr obj)
+    {
+        if (obj != IntPtr.Zero) ((ReleaseFn)Fn(obj, SlotRelease, typeof(ReleaseFn)))(obj);
+    }
+
+    static bool IsRemoved(int hr)
+    {
+        // DXGI_ERROR_DEVICE_REMOVED, _HUNG, _RESET, DRIVER_INTERNAL_ERROR
+        uint u = unchecked((uint)hr);
+        return u == 0x887A0005 || u == 0x887A0006 || u == 0x887A0007 || u == 0x887A0020;
+    }
+
+    // Returns "Healthy <detail>", "Lost <detail>" or "Unknown <detail>".
+    public static string Check(uint vendor, uint device, uint subsys, int timeoutMs)
+    {
+        Guid iidFactory1 = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        IntPtr factory, match = IntPtr.Zero;
+        int hr = CreateDXGIFactory1(ref iidFactory1, out factory);
+        if (hr < 0) return string.Format("Unknown CreateDXGIFactory1 failed 0x{0:X8}", hr);
+        int found = 0;
+        string name = "";
+        try
+        {
+            EnumAdapters1Fn enumAdapters = (EnumAdapters1Fn)Fn(factory, SlotEnumAdapters1, typeof(EnumAdapters1Fn));
+            for (uint i = 0; i < 16; i++)
+            {
+                IntPtr adapter;
+                if (enumAdapters(factory, i, out adapter) < 0) break;
+                AdapterDesc1 desc;
+                ((GetDesc1Fn)Fn(adapter, SlotGetDesc1, typeof(GetDesc1Fn)))(adapter, out desc);
+                bool same = desc.VendorId == vendor && desc.DeviceId == device && (subsys == 0 || desc.SubSysId == subsys);
+                if (same) { found++; if (match == IntPtr.Zero) { match = adapter; name = desc.Description; continue; } }
+                Release(adapter);
+            }
+        }
+        finally { Release(factory); }
+
+        if (found == 0) return "Unknown adapter not listed by DXGI";
+        if (found > 1) { Release(match); return "Unknown several identical adapters"; }
+
+        IntPtr dev = IntPtr.Zero, ctx = IntPtr.Zero, query = IntPtr.Zero;
+        try
+        {
+            int level;
+            hr = D3D11CreateDevice(match, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, 7, out dev, out level, out ctx);
+            if (IsRemoved(hr)) return string.Format("Lost D3D11CreateDevice 0x{0:X8} on {1}", hr, name);
+            if (hr < 0) return string.Format("Unknown D3D11CreateDevice 0x{0:X8} on {1}", hr, name);
+
+            QueryDesc qd = new QueryDesc();          // D3D11_QUERY_EVENT
+            hr = ((CreateQueryFn)Fn(dev, SlotCreateQuery, typeof(CreateQueryFn)))(dev, ref qd, out query);
+            if (hr < 0) return string.Format("Unknown CreateQuery 0x{0:X8}", hr);
+            ((EndFn)Fn(ctx, SlotEnd, typeof(EndFn)))(ctx, query);
+            ((FlushFn)Fn(ctx, SlotFlush, typeof(FlushFn)))(ctx);
+
+            GetDataFn getData = (GetDataFn)Fn(ctx, SlotGetData, typeof(GetDataFn));
+            RemovedReasonFn removed = (RemovedReasonFn)Fn(dev, SlotDeviceRemovedReason, typeof(RemovedReasonFn));
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (true)
+            {
+                hr = getData(ctx, query, IntPtr.Zero, 0, 0);
+                if (hr == 0) break;                       // S_OK: the GPU signalled
+                if (IsRemoved(hr)) return string.Format("Lost GetData 0x{0:X8} on {1}", hr, name);
+                int reason = removed(dev);
+                if (IsRemoved(reason)) return string.Format("Lost device removed 0x{0:X8} on {1}", reason, name);
+                if (DateTime.UtcNow > deadline) return string.Format("Lost no answer from the GPU within {0} ms on {1}", timeoutMs, name);
+                System.Threading.Thread.Sleep(20);
+            }
+            int last = removed(dev);
+            if (IsRemoved(last)) return string.Format("Lost device removed 0x{0:X8} on {1}", last, name);
+            return "Healthy " + name;
+        }
+        finally { Release(query); Release(ctx); Release(dev); Release(match); }
+    }
+}
+'@
+
+function Invoke-DxProbe {
+    # Runs in the child process started by Get-DxHealth (or by "probe").
+    param([string]$Id)
+    if ($Id -notmatch 'VEN_([0-9A-Fa-f]{4})&DEV_([0-9A-Fa-f]{4})(?:&SUBSYS_([0-9A-Fa-f]{8}))?') {
+        return 'PROBE Unknown not a PCI instance ID'
+    }
+    $vendor = [Convert]::ToUInt32($Matches[1], 16)
+    $device = [Convert]::ToUInt32($Matches[2], 16)
+    $subsys = [uint32]0
+    if ($Matches[3]) { $subsys = [Convert]::ToUInt32($Matches[3], 16) }
+    try {
+        if (-not ('EgpuDxProbe' -as [type])) { Add-Type -TypeDefinition $DxProbeSource -Language CSharp }
+        return 'PROBE ' + [EgpuDxProbe]::Check($vendor, $device, $subsys, 5000)
+    }
+    catch { return "PROBE Unknown $($_.Exception.Message)" }
+}
+
+function Get-DxHealth {
+    # Healthy | Lost | Unknown, from the DirectX probe run in a child process.
+    param([string]$Id)
+    $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    $arguments = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "{0}" -Action Probe -GpuInstanceId "{1}"' -f $PSCommandPath, $Id
+    $r = Invoke-Tool -Exe $ps -Arguments $arguments -TimeoutSec 40
+    $Run.LastProbe = "DirectX probe exit $($r.ExitCode): $($r.Output)"
+    if ($r.Output -match 'PROBE (Healthy|Lost)\b') { return $Matches[1] }
+    return 'Unknown'
+}
+
 function Get-Health {
     # Healthy | Lost | Absent | Disabled | Error | Unknown
     #   Lost    : present for Windows, but the driver reports the hardware gone.
@@ -322,7 +478,7 @@ function Get-Health {
     if (-not $dev -or -not $dev.Present) { return 'Absent' }
     if ("$($dev.Problem)" -eq 'CM_PROB_DISABLED') { return 'Disabled' }
     if ($dev.Status -ne 'OK') { return 'Error' }
-    if ($State.Gpu -notlike 'PCI\VEN_10DE*') { return 'Healthy' }      # no vendor probe: PnP status only
+    if ($State.Gpu -notlike 'PCI\VEN_10DE*') { return (Get-DxHealth $State.Gpu) }
     $smi = Get-NvidiaSmiPath
     if (-not $smi) { return 'Healthy' }
     $r = Invoke-Tool -Exe $smi -Arguments '--query-gpu=pci.bus_id,name --format=csv,noheader' -TimeoutSec 20
@@ -866,6 +1022,13 @@ if ($MyInvocation.InvocationName -eq '.') { return }
 $cfg = Get-Config
 
 if ($Action -eq 'Detect') { Find-EgpuCandidates; return }
+if ($Action -eq 'Probe') {
+    $id = Resolve-GpuId (Get-State)
+    if (-not $id) { Write-Host 'PROBE Unknown no eGPU identified'; exit 3 }
+    Assert-SafeId $id
+    Write-Host (Invoke-DxProbe $id)
+    exit 0
+}
 if ($Action -eq 'Status') { Show-Status; return }
 
 if ($DryRun) {

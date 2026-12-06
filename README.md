@@ -32,9 +32,10 @@ about fifteen seconds.
 
 - Windows 10 or 11, with the Windows PowerShell 5.1 that ships with it.
 - An administrator account: installing and every recovery need elevation.
-- For an NVIDIA card, `nvidia-smi` (installed with the driver) is what tells a lost card apart.
-  The script also runs with other vendors' cards, but then it only sees what Device Manager shows,
-  which isn't enough to spot a lost card.
+- Any NVIDIA card, whatever the model: `nvidia-smi`, installed with the driver, is what tells a
+  lost card apart.
+- AMD and Intel Arc cards go through a DirectX check instead (see below). **That check has never
+  been tried on a card that actually lost power**, as I don't own one. Reports are welcome.
 
 ## Installation
 
@@ -70,6 +71,7 @@ powershell -ExecutionPolicy Bypass -File Recover-eGPU.ps1 install
 | `egpu uninstall` | Removes the tasks and the program folder. Logs are kept. |
 | `egpu status` | Card, its health, settings, tasks, last lines of the log. |
 | `egpu detect` | Lists the cards that look like an eGPU. |
+| `egpu probe` | Runs the DirectX check on the card and prints the verdict. Works with any brand, no admin rights needed. |
 | `egpu` | Recovers the card now if it is lost. `-Force` acts even when it looks fine. |
 | `egpu -Force -DryRun` | Shows the commands that would run, without changing anything. Needs no elevation. |
 | `egpu -Stage rootport` | Last resort, by hand: disables and re-enables the PCIe port of the card. |
@@ -78,16 +80,23 @@ powershell -ExecutionPolicy Bypass -File Recover-eGPU.ps1 install
 
 ### When the card counts as lost
 
-The script only acts when it is sure. It checks what Device Manager says, then asks `nvidia-smi`.
+The script only acts when it is sure. It checks what Device Manager says first. If Windows says
+the card is fine, it asks the card itself:
+
+- **NVIDIA**: `nvidia-smi` must list the card on its PCI bus.
+- **Other brands**: the script opens the card through Direct3D 11, the way a game would, sends it
+  an empty piece of work and waits up to five seconds for the GPU to report it done. A card that
+  lost power can't answer. This runs in a separate process with a time limit, so a crash or a
+  hang in the driver just gives "Unknown". `egpu probe` runs it by hand.
 
 | State | Meaning | Automatic action |
 | --- | --- | --- |
-| Healthy | `nvidia-smi` sees the card on its PCI bus | none |
-| Lost | Windows says OK, the driver says the card is lost | recovery |
+| Healthy | The card answered | none |
+| Lost | Windows says OK, but the card doesn't answer | recovery |
 | Error | Windows reports a problem code (Code 43...) | recovery |
 | Absent | The card isn't connected | none |
 | Disabled | You disabled it in Device Manager | none, even with `-Force` |
-| Unknown | `nvidia-smi` failed for another reason (driver update in progress...) | none |
+| Unknown | The check failed for another reason (driver update in progress, probe crashed...) | none |
 
 ### The recovery
 
@@ -191,7 +200,13 @@ On a Dell G15 laptop (Windows 11) with a GeForce RTX 5070 on an M.2 adapter:
 - a card stuck in Code 43 came back once RM1774520 was restored and the device restarted.
 
 The automatic tasks run fine (as SYSTEM, every 5 minutes), but I haven't yet had a real outage
-since the last version. Feedback from other setups (Thunderbolt, OCuLink, AMD cards) is welcome.
+since the last version.
+
+The DirectX check gives the right answer on a healthy RTX 5070 and on the laptop's Intel UHD
+Graphics. It says "Unknown" for a disabled card. Whether it really sees an AMD or Intel Arc card as
+lost after a power cut is untested, because I have no such card. If you try it, the output of
+`egpu probe` and the log would help a lot. Feedback from other setups (Thunderbolt, OCuLink) is
+welcome too.
 
 ## Development
 
@@ -200,8 +215,8 @@ powershell -ExecutionPolicy Bypass -File tests\Run-Tests.ps1
 ```
 
 runs a syntax check, PSScriptAnalyzer and the Pester tests (Pester 5 or later). The tests fake
-everything that touches the system (devices, `pnputil`, `nvidia-smi`, the registry, the audio
-service, the power state), so they need neither an eGPU nor admin rights.
+everything that touches the system (devices, `pnputil`, `nvidia-smi`, the DirectX check, the
+registry, the audio service, the power state), so they need neither an eGPU nor admin rights.
 
 Keep `Recover-eGPU.ps1` in plain ASCII: Windows PowerShell 5.1 reads a file without a BOM as ANSI.
 

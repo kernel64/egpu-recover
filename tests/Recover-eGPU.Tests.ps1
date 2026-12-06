@@ -56,6 +56,8 @@ Describe 'Recover-eGPU' {
                 Smi         = $SmiHealthy
                 SmiQueue    = New-Object System.Collections.ArrayList      # answers served before Smi
                 SmiCalls    = 0
+                Dx          = @{ ExitCode = 0; Output = 'PROBE Healthy AMD Radeon RX 9070' }
+                DxCalls     = 0
                 Calls       = New-Object System.Collections.ArrayList      # pnputil command lines
                 OnPnp       = { param($a) [pscustomobject]@{ ExitCode = 0; Output = 'ok' } }
                 Log         = New-Object System.Collections.ArrayList
@@ -106,6 +108,10 @@ Describe 'Recover-eGPU' {
                     return [pscustomobject]$next
                 }
                 return [pscustomobject]$global:W.Smi
+            }
+            if ($Exe -like '*powershell.exe') {
+                $global:W.DxCalls++
+                return [pscustomobject]$global:W.Dx
             }
             [void]$global:W.Calls.Add($Arguments)
             return (& $global:W.OnPnp $Arguments)
@@ -206,12 +212,63 @@ Describe 'Recover-eGPU' {
             $global:W.Devices[$GPU].Problem = 'CM_PROB_FAILED_POST_START'
             Get-Health $state | Should -Be 'Error'
         }
-        It 'trusts the PnP status for a non-NVIDIA card' {
+        It 'uses nvidia-smi, not the DirectX probe, for an NVIDIA card' {
+            Get-Health $state | Should -Be 'Healthy'
+            $global:W.DxCalls | Should -Be 0
+        }
+    }
+
+    Context 'Get-Health for a non-NVIDIA card (DirectX probe)' {
+        BeforeEach {
             $amd = 'PCI\VEN_1002&DEV_7550&SUBSYS_00000000&REV_C0\SERIAL02'
             $global:W.Devices[$amd] = New-Device $amd 'AMD Radeon RX 9070' 'Display' $PORT 45
-            $state.Gpu = $amd
+            $state = Get-State; $state.Gpu = $amd; $state.BusNumber = 45
+        }
+
+        It 'is Healthy when the probe says so, without calling nvidia-smi' {
             Get-Health $state | Should -Be 'Healthy'
+            $global:W.DxCalls | Should -Be 1
             $global:W.SmiCalls | Should -Be 0
+        }
+        It 'is Lost when the GPU does not answer the probe' {
+            $global:W.Dx = @{ ExitCode = 0; Output = 'PROBE Lost no answer from the GPU within 5000 ms on AMD Radeon RX 9070' }
+            Get-Health $state | Should -Be 'Lost'
+        }
+        It 'is Unknown when the probe cannot tell' {
+            $global:W.Dx = @{ ExitCode = 0; Output = 'PROBE Unknown adapter not listed by DXGI' }
+            Get-Health $state | Should -Be 'Unknown'
+        }
+        It 'is Unknown when the probe crashes or hangs' {
+            $global:W.Dx = @{ ExitCode = -999; Output = 'TIMEOUT after 40s' }
+            Get-Health $state | Should -Be 'Unknown'
+            $global:W.Dx = @{ ExitCode = -1073741819; Output = '' }
+            Get-Health $state | Should -Be 'Unknown'
+        }
+        It 'is not probed when Windows already reports a problem' {
+            $global:W.Devices[$amd].Status = 'Error'
+            $global:W.Devices[$amd].Problem = 'CM_PROB_FAILED_POST_START'
+            Get-Health $state | Should -Be 'Error'
+            $global:W.DxCalls | Should -Be 0
+        }
+        It 'recovers a lost card with a restart, then sees it healthy again' {
+            $cfg.GpuInstanceId = $amd
+            $global:W.Dx = @{ ExitCode = 0; Output = 'PROBE Lost device removed 0x887A0005 on AMD Radeon RX 9070' }
+            $global:W.OnPnp = {
+                param($a)
+                if ($a -like '/restart-device*DEV_7550*') { $global:W.Dx = @{ ExitCode = 0; Output = 'PROBE Healthy AMD Radeon RX 9070' } }
+                return [pscustomobject]@{ ExitCode = 0; Output = 'ok' }
+            }
+            Invoke-Recovery
+            $global:W.Calls[0] | Should -BeLike '/restart-device*DEV_7550*'
+            (Get-Calls '/remove-device*DEV_7550*').Count | Should -Be 0
+            $global:W.Reg.Count | Should -Be 0
+            $Run.ExitCode | Should -Be 0
+        }
+    }
+
+    Context 'Invoke-DxProbe' {
+        It 'answers Unknown for an ID it cannot parse, without loading DirectX' {
+            Invoke-DxProbe 'ACPI\PNP0A08\0' | Should -Be 'PROBE Unknown not a PCI instance ID'
         }
     }
 
