@@ -203,7 +203,8 @@ The automatic tasks run fine (as SYSTEM, every 5 minutes), but I haven't yet had
 since the last version.
 
 The DirectX check gives the right answer on a healthy RTX 5070 and on the laptop's Intel UHD
-Graphics. It says "Unknown" for a disabled card. Whether it really sees an AMD or Intel Arc card as
+Graphics, both from a normal session and as SYSTEM in session 0, which is how the scheduled tasks
+run it. It says "Unknown" for a disabled card. Whether it really sees an AMD or Intel Arc card as
 lost after a power cut is untested, because I have no such card. If you try it, the output of
 `egpu probe` and the log would help a lot. Feedback from other setups (Thunderbolt, OCuLink) is
 welcome too.
