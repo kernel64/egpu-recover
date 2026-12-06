@@ -1,0 +1,4 @@
+* text=auto
+# Windows scripts: always CRLF in the working copy (cmd.exe misreads LF-only batch files)
+*.cmd text eol=crlf
+*.ps1 text eol=crlf

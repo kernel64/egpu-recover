@@ -1,0 +1,6 @@
+# Local configuration and run-time files (the installed copies live outside the repo)
+/config.json
+*.log
+*.log.1
+state.json
+testResults.xml
